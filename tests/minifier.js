@@ -1977,7 +1977,7 @@ QUnit.test('Ignore custom fragments', function(assert) {
       /<(WC@[\s\S]*?)>(.*?)<\/\1>/
     ]
   }), input);
-  output = 'foo<wc @bar>baz moo</wc>loo';
+  output = 'foo<wc@bar>baz moo</wc@bar>loo';
   assert.equal(minify(input, {
     collapseWhitespace: true
   }), output);
@@ -3929,4 +3929,238 @@ QUnit.test('minify Content-Security-Policy', function(assert) {
 
   input = '<meta http-equiv="content-security-policy" content="default-src \'self\'; img-src https://*;">';
   assert.equal(minify(input), input);
+});
+
+function repeat(str, count) {
+  return new Array(count + 1).join(str);
+}
+
+function now() {
+  if (typeof process !== 'undefined' && process.hrtime) {
+    var time = process.hrtime();
+    return time[0] * 1e3 + time[1] / 1e6;
+  }
+  if (typeof performance !== 'undefined' && performance.now) {
+    return performance.now();
+  }
+  return Date.now();
+}
+
+// Doubling the input should no more than double the time, where quadratic time quadruples it
+function assertLinearGrowth(assert, run, count, label) {
+  function time(size) {
+    var start = now();
+    try {
+      run(size);
+    }
+    catch (err) {
+      // What is timed is the parse, also where it ends in an error
+    }
+    return now() - start;
+  }
+  time(count / 8);
+  for (var attempt = 0; attempt < 4; attempt++) {
+    var small = time(count / 2);
+    var large = time(count);
+    if (large <= small * 3 + 50) {
+      assert.ok(true, label);
+      return;
+    }
+  }
+  assert.ok(false, label + ' takes more than linear time');
+}
+
+QUnit.test('Reads an end tag with quoted values up to where browsers end it', function(assert) {
+  var code = '<img src=x onerror=alert(1)>';
+  var input = '<b>x</b a="><img src=x onerror=alert(1)>">';
+  assert.equal(minify(input), '<b>x</b>');
+  assert.equal(minify(input, { collapseWhitespace: true }), '<b>x</b>');
+  assert.equal(minify(input, { removeComments: true }), '<b>x</b>');
+  assert.equal(minify('<p>a</p b=\'"\' c=">' + code + '">b'), '<p>a</p>b');
+  // Only a quote right after a `=` opens a value
+  assert.equal(minify('<p>a</p "b>c'), '<p>a</p>c');
+});
+
+QUnit.test('Reads tag names up to where browsers end them', function(assert) {
+  var code = '<img src=x onerror=alert(1)>';
+  var input = '<textarea@x><p title="</textarea>' + code + '">x</p>';
+  var output = '<textarea@x><p title="</textarea>' + code + '">x</p></textarea@x>';
+  assert.equal(minify(input), output);
+  assert.equal(minify(input, { collapseWhitespace: true }), output);
+  assert.equal(minify(input, { removeComments: true }), output);
+  ['textarea', 'title', 'style', 'script'].forEach(function(tag) {
+    ['@', '<', '"', '\u00A0'].forEach(function(char) {
+      // Another element than the one the name starts with, so its content is markup
+      var input = '<' + tag + char + 'x><p title="</' + tag + '>' + code + '">x</p></' + tag + char + 'x>';
+      assert.equal(minify(input).replace('&lt;', '<'), input);
+
+      // Not the end of the element, so its content goes on
+      input = '<' + tag + '>x</' + tag + char + 'x><p title="">' + code + '</p></' + tag + '>';
+      var output = minify(input);
+      assert.ok(output.indexOf('</' + tag + '><p') === -1 && output.slice(-tag.length - 3) === '</' + tag + '>', output);
+    });
+  });
+});
+
+QUnit.test('Keeps `htmlmin:ignore` comments from joining text to a tag', function(assert) {
+  var marker = '<!-- htmlmin:ignore -->';
+  var code = 'img src=x onerror=alert(1)>';
+  var input = marker + '<' + marker + code;
+  assert.throws(function() {
+    minify(input);
+  }, /Parse Error/);
+  assert.equal(minify(input, { continueOnParseError: true }), input);
+  assert.equal(minify(input, { continueOnParseError: true, collapseWhitespace: true }), input);
+  assert.equal(minify(input, { continueOnParseError: true, removeComments: true }), '&lt;' + code);
+
+  // Browsers read the comments as such, or as part of the tag name, so they stay
+  [
+    marker + '<' + marker + code,
+    marker + 'a<b' + marker + code,
+    '<b' + marker + marker + code,
+    '<b' + marker + code + marker,
+    marker + '<b ' + marker + code,
+    marker + '<b title="c"' + marker + code
+  ].forEach(function(input) {
+    var output = minify(input, { continueOnParseError: true });
+    assert.ok(output.indexOf(marker) !== -1 && output.indexOf('<' + code) === -1 && !/<b[^>]*img src/.test(output), output);
+  });
+});
+
+QUnit.test('Keeps text from becoming tags where nodes after a `<` are removed', function(assert) {
+  var options = { continueOnParseError: true, removeComments: true, removeEmptyElements: true, removeOptionalTags: true };
+  var rest = 'img src=x onerror=alert(1)>';
+
+  ['<!-- -->', '<b></b>', '<b></b><!-- --><i></i>', '</foo>', '</>'].forEach(function(node) {
+    assert.equal(minify('<p>a<' + node + rest, options), '<p>a&lt;' + rest, node);
+  });
+  assert.equal(minify('<im<!-- -->g src=x onerror=alert(1)>', options), '<im<!-- -->g src=x onerror=alert(1)></im<!-->');
+  assert.equal(minify('a<<!-- htmlmin:ignore -->' + rest + '<!-- htmlmin:ignore -->', options), 'a&lt;' + rest);
+  assert.equal(minify('a <<!-- htmlmin:ignore --> b<!-- htmlmin:ignore -->', options), 'a < b');
+
+  // Where the `<` starts no tag, or did so before, it stays as is
+  assert.equal(minify('a < b<!-- -->c', options), 'a < bc');
+  assert.equal(minify('a <<!-- -->1', options), 'a <1');
+  assert.equal(minify('a <<!-- --><b>c</b>', options), 'a <<b>c</b>');
+});
+
+QUnit.test('Reads `<!` without a comment or doctype as a comment, as browsers do', function(assert) {
+  ['<!x>a', '<!-<img src=x onerror=alert(1)>a', '<!>a', 'a<!x'].forEach(function(input) {
+    assert.equal(minify(input, { continueOnParseError: true, decodeEntities: true }), input);
+  });
+  assert.equal(minify('<!-<img src=x onerror=alert(1)>a', { continueOnParseError: true, removeComments: true }), 'a');
+  // What is left open or broken stays as written
+  assert.equal(minify('<!-- a<p>b</p>', { continueOnParseError: true, removeComments: true }), '<!-- a<p>b</p>');
+  assert.equal(minify('<!doctype html <p>a</p>', { continueOnParseError: true, removeComments: true }), '<!doctype html <p>a</p>');
+  assert.throws(function() {
+    minify('<!x>a');
+  }, /Parse Error/);
+});
+
+QUnit.test('Drops the comment end that hid a script from old browsers', function(assert) {
+  var options = { minifyJS: true };
+  assert.equal(minify('<script><!--\na()\n  --> \n</script>', options), '<script>a()</script>');
+  assert.equal(minify('<script><!--\na()\n//-->\n</script>', options), '<script>a()</script>');
+  // On the line of the code, it's an operator
+  assert.equal(minify('<script><!--\nfor(;b-->0;)a()</script>', options), minify('<script>for(;b-->0;)a()</script>', options));
+});
+
+QUnit.test('Keeps escapes in CSS URLs with `minifyURLs`', function(assert) {
+  var urls = [];
+  var options = {
+    minifyCSS: true,
+    minifyURLs: function(url) {
+      urls.push(url);
+      return url.replace('https://example.com', '');
+    }
+  };
+  assert.equal(minify('<div style="background:url(https://example.com/a.png)"></div>', options), '<div style="background:url(/a.png)"></div>');
+  urls = [];
+  var output = minify('<div style="background:url(https://example.com/a\\(b\\).png)"></div>', options);
+  assert.ok(output.indexOf('a\\(b\\).png') !== -1, output);
+  assert.deepEqual(urls, ['https://example.com/a\\(b\\).png']);
+  // RelateUrl doesn't read escapes, so they are kept as written
+  output = minify('<div style="background:url(https://example.com/a\\(b\\).png)"></div>', { minifyCSS: true, minifyURLs: 'https://example.com/' });
+  assert.ok(output.indexOf('https://example.com/a\\(b\\).png') !== -1, output);
+});
+
+QUnit.test('Keeps the end tag of a raw text element that is never closed as written, and reports it', function(assert) {
+  ['<title>x</title', '<textarea>x</textarea a="&quot;&gt;&lt;b&gt;', '<style>a { b: c }</style ', '<script>a( )</script b="'].forEach(function(input) {
+    [false, true].forEach(function(continueOnParseError) {
+      var messages = [];
+      var options = {
+        continueOnParseError: continueOnParseError,
+        decodeEntities: true,
+        minifyCSS: true,
+        minifyJS: true,
+        log: function(message) {
+          messages.push(message);
+        }
+      };
+      assert.equal(minify(input, options), input);
+      assert.ok(messages.some(function(message) {
+        return /^Warning: Kept everything from line 1, column \d+ as written, as the end tag there is never closed$/.test(message);
+      }), input);
+    });
+  });
+});
+
+QUnit.test('Keeps a tag that is never closed as written, with what follows', function(assert) {
+  var options = { collapseWhitespace: true, continueOnParseError: true, decodeEntities: true, includeAutoGeneratedTags: true, removeComments: true };
+  [
+    '<a title="<img src=x onerror=alert(1)>',
+    '<a title = \'&#39;  <!-- a --> <b>c</b>',
+    '<p>a<img src=x onerror=alert(1) '
+  ].forEach(function(input) {
+    assert.equal(minify(input, options), input);
+  });
+});
+
+QUnit.test('Keeps everything as written from a tag, comment, or doctype it can\'t read', function(assert) {
+  var options = { collapseWhitespace: true, continueOnParseError: true, decodeEntities: true, removeComments: true };
+  var code = '<img src=x onerror=alert(1)>';
+  [
+    '<a title="' + code + '"=>b</a>  <!-- c -->',
+    '<a "<b>c</b>  <!-- d --> e',
+    // Browsers read this as text, but not the parser
+    '<textarea a="b"=><p title="&lt;/textarea>&lt;img src=x onerror=alert(1)>">b</p></textarea>',
+    '<!-- a ' + code + '  <b>c</b>',
+    '<!doctype html ' + code + '  <b>c</b>'
+  ].forEach(function(input) {
+    var messages = [];
+    options.log = function(message) {
+      messages.push(message);
+    };
+    assert.equal(minify('<p>a  b</p>  ' + input, options), '<p>a b</p>' + input);
+    assert.ok(messages.some(function(message) {
+      return /Kept everything from here as written/.test(message);
+    }), input);
+  });
+});
+
+QUnit.test('Takes linear time on long runs', function(assert) {
+  assertLinearGrowth(assert, function(count) {
+    minify('<!DOCTYPE html' + repeat('\xA0', count) + '>');
+  }, 20000, 'non-breaking spaces in a doctype');
+  assertLinearGrowth(assert, function(count) {
+    minify('<script><!--\n' + repeat('\n', count) + 'a</script>', { minifyJS: true });
+  }, 20000, 'line breaks in a script hidden from old browsers');
+  assertLinearGrowth(assert, function(count) {
+    minify('<a onclick="a' + repeat(' ', count) + 'b">c</a>');
+  }, 20000, 'spaces in an event handler attribute');
+  assertLinearGrowth(assert, function(count) {
+    minify('<p style="' + repeat('background:url(', count) + '">', { minifyCSS: true });
+  }, 4000, '`url(` in CSS');
+  assertLinearGrowth(assert, function(count) {
+    minify('<script>' + repeat('</script', count));
+  }, 4000, 'end tag names in raw text');
+  assertLinearGrowth(assert, function(count) {
+    minify('<style>' + repeat('</style a="', count));
+  }, 4000, 'end tags with quoted values in raw text');
+  assertLinearGrowth(assert, function(count) {
+    minify(repeat('</b a=">', count));
+  }, 20000, 'end tags with quoted values');
+  assertLinearGrowth(assert, function(count) {
+    minify(repeat('x<!-- htmlmin:ignore -->y<!-- htmlmin:ignore -->', count), { continueOnParseError: true });
+  }, 4000, '`htmlmin:ignore` comments');
 });

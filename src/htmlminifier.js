@@ -8,8 +8,22 @@ var TokenChain = require('./tokenchain');
 var Terser = require('terser');
 var utils = require('./utils');
 
+// Where the run of characters matching `reChar` that ends `str` starts: A loop, as an
+// end-anchored pattern tries every run of them in the string
+function trailingRunStart(str, reChar) {
+  var end = str.length;
+  while (end > 0 && reChar.test(str.charAt(end - 1))) {
+    end--;
+  }
+  return end;
+}
+
 function trimWhitespace(str) {
-  return str && str.replace(/^[ \n\r\t\f]+/, '').replace(/[ \n\r\t\f]+$/, '');
+  if (!str) {
+    return str;
+  }
+  str = str.replace(/^[ \n\r\t\f]+/, '');
+  return str.slice(0, trailingRunStart(str, /[ \n\r\t\f]/));
 }
 
 var RE_WS_CHAR = /[ \n\r\t\f\xA0]/;
@@ -27,7 +41,7 @@ function trailingWhitespace(str) {
 function collapseWhitespaceAll(str) {
   // Non-breaking space is specifically handled inside the replacer function here:
   return str && str.replace(/[ \n\r\t\f\xA0]+/g, function(spaces) {
-    return spaces === '\t' ? '\t' : spaces.replace(/(^|\xA0+)[^\xA0]+/g, '$1 ');
+    return spaces === '\t' ? '\t' : spaces.replace(/[^\xA0]+/g, ' ');
   });
 }
 
@@ -824,6 +838,8 @@ function processOptions(values) {
     minifyJS: identity,
     minifyURLs: identity
   };
+  // Whether URLs are minified by RelateUrl, which doesn't read CSS escapes
+  var relatesURLs = false;
   Object.keys(values).forEach(function(key) {
     var value = values[key];
     if (key === 'caseSensitive') {
@@ -844,7 +860,13 @@ function processOptions(values) {
         value = {};
       }
       options.minifyCSS = function(text, type) {
-        text = text.replace(/(url\s*\(\s*)("|'|)(.*?)\2(\s*\))/ig, function(match, prefix, quote, url, suffix) {
+        // A URL ends at its closing quote, or unquoted, at a space or a parenthesis that isn't escaped
+        text = text.replace(/(url\s*\(\s*)(?:"([^"]*)"|'([^']*)'|((?:[^\s()\\]|\\\S)+))(\s*\))/ig, function(match, prefix, doubleQuoted, singleQuoted, unquoted, suffix) {
+          var quote = typeof doubleQuoted === 'string' ? '"' : typeof singleQuoted === 'string' ? '\'' : '';
+          var url = quote === '"' ? doubleQuoted : quote ? singleQuoted : unquoted;
+          if (relatesURLs && url.indexOf('\\') !== -1) {
+            return match;
+          }
           return prefix + quote + options.minifyURLs(url) + quote + suffix;
         });
         var cleanCssOutput = new CleanCSS(value).minify(wrapCSS(text, type));
@@ -865,7 +887,7 @@ function processOptions(values) {
       (value.parse || (value.parse = {})).bare_returns = false;
       options.minifyJS = function(text, inline) {
         var start = text.match(/^\s*<!--.*/);
-        var code = start ? text.slice(start[0].length).replace(/\n\s*-->\s*$/, '') : text;
+        var code = start ? removeCommentEnd(text.slice(start[0].length)) : text;
         value.parse.bare_returns = inline;
         var result = Terser.minify(code, value);
         if (result.error) {
@@ -885,6 +907,7 @@ function processOptions(values) {
       else if (typeof value !== 'object') {
         value = {};
       }
+      relatesURLs = true;
       options.minifyURLs = function(text) {
         try {
           return RelateUrl.relate(text, value);
@@ -901,6 +924,54 @@ function processOptions(values) {
   });
   return options;
 }
+
+// Drop the comment end that hid a script from old browsers, on a line of its own
+function removeCommentEnd(code) {
+  var trimmed = code.slice(0, trailingRunStart(code, /\s/));
+  if (trimmed.slice(-3) !== '-->') {
+    return code;
+  }
+  var rest = trimmed.slice(0, -3);
+  var body = rest.slice(0, trailingRunStart(rest, /\s/));
+  return rest.indexOf('\n', body.length) === -1 ? code : body;
+}
+
+// Like `str.replace(re, fn)`, with the whitespace around each match: Matching it in the pattern
+// takes quadratic time on long runs of whitespace
+function replaceWithSpaceAround(str, re, fn) {
+  var result = '', last = 0, match;
+  re.lastIndex = 0;
+  while ((match = re.exec(str))) {
+    var start = match.index, end = re.lastIndex;
+    if (end === start) {
+      re.lastIndex++;
+      continue;
+    }
+    while (start > last && /\s/.test(str.charAt(start - 1))) {
+      start--;
+    }
+    while (end < str.length && /\s/.test(str.charAt(end))) {
+      end++;
+    }
+    result += str.slice(last, start) + fn(str.slice(start, end));
+    last = re.lastIndex = end;
+  }
+  return result + str.slice(last);
+}
+
+// Whether the markup before `index` ends in a tag that is not closed, so that what is put there
+// would join that tag
+function splitsTag(str, index) {
+  var start = index;
+  while (start > 0 && !/[\s>]/.test(str.charAt(start - 1))) {
+    start--;
+  }
+  return /<(?:[a-z/!?]|$)/i.test(str.slice(start, index));
+}
+
+// Markup that ends within a tag
+var RE_TAG_OPEN = /^(?:[^<]|<(?![a-z!/?]))*<(?=[a-z!/?])(?!!--)(?:[^=]|=\s*(?:"[^"]*"|'[^']*')|=(?!\s*["']))*$/i;
+var RE_TAG_START_CHAR = /^[a-z!/?]/i;
 
 function uniqueId(value) {
   var id;
@@ -1016,6 +1087,7 @@ function minify(value, options, partialMarkup) {
       ignoredMarkupChunks = [],
       ignoredCustomMarkupChunks = [],
       uidIgnore,
+      reIgnorePlaceholder,
       uidAttr,
       uidPattern;
   // How many elements are open whose end tag ends them wherever it stands (see `RE_FALLBACK_END`),
@@ -1029,7 +1101,13 @@ function minify(value, options, partialMarkup) {
   // so that we don't have to worry what's there.
   // for all we care there might be
   // completely-horribly-broken-alien-non-html-emoj-cthulhu-filled content
-  value = value.replace(/<!-- htmlmin:ignore -->([\s\S]*?)<!-- htmlmin:ignore -->/g, function(match, group1) {
+  value = value.replace(/<!-- htmlmin:ignore -->([\s\S]*?)<!-- htmlmin:ignore -->/g, function(match, group1, offset, string) {
+    // Where the comments split a tag, or what they hold ends within one, browsers read it with
+    // what is outside them: Keep it as written
+    if (splitsTag(string, offset) || splitsTag(string, offset + 23 + group1.length) ||
+        RE_TAG_OPEN.test(group1.slice(group1.lastIndexOf('>') + 1))) {
+      return match;
+    }
     if (!uidIgnore) {
       uidIgnore = uniqueId(value);
       var pattern = new RegExp('^' + uidIgnore + '([0-9]+)$');
@@ -1040,6 +1118,7 @@ function minify(value, options, partialMarkup) {
         options.ignoreCustomComments = [];
       }
       options.ignoreCustomComments.push(pattern);
+      reIgnorePlaceholder = new RegExp('^<!--' + uidIgnore + '([0-9]+)-->$');
     }
     var token = '<!--' + uidIgnore + ignoredMarkupChunks.length + '-->';
     ignoredMarkupChunks.push(group1);
@@ -1050,9 +1129,9 @@ function minify(value, options, partialMarkup) {
     return re.source;
   });
   if (customFragments.length) {
-    var reCustomIgnore = new RegExp('\\s*(?:' + customFragments.join('|') + ')+\\s*', 'g');
+    var reCustomIgnore = new RegExp('(?:' + customFragments.join('|') + ')+', 'g');
     // temporarily replace custom ignored fragments with unique attributes
-    value = value.replace(reCustomIgnore, function(match) {
+    value = replaceWithSpaceAround(value, reCustomIgnore, function(match) {
       if (!uidAttr) {
         uidAttr = uniqueId(value);
         uidPattern = new RegExp('(\\s*)' + uidAttr + '([0-9]+)' + uidAttr + '(\\s*)', 'g');
@@ -1094,7 +1173,13 @@ function minify(value, options, partialMarkup) {
         }
       }
       var token = uidAttr + ignoredCustomMarkupChunks.length + uidAttr;
-      ignoredCustomMarkupChunks.push(/^(\s*)[\s\S]*?(\s*)$/.exec(match));
+      // The fragment with the whitespace before and after it
+      var prefixEnd = 0;
+      while (prefixEnd < match.length && /\s/.test(match.charAt(prefixEnd))) {
+        prefixEnd++;
+      }
+      var suffixStart = Math.max(prefixEnd, trailingRunStart(match, /\s/));
+      ignoredCustomMarkupChunks.push([match, match.slice(0, prefixEnd), match.slice(suffixStart)]);
       return '\t' + token + '\t';
     });
   }
@@ -1163,6 +1248,24 @@ function minify(value, options, partialMarkup) {
   // look for trailing whitespaces from previously processed text
   // which may not be trimmed due to a following comment or an empty
   // element which has now been removed
+  // A `<` kept as text with `continueOnParseError` comes to stand before what wasn't next to it,
+  // where what was between them is removed: Escape it where browsers would read it with `next`
+  // as the start of a tag, comment, or doctype
+  function escapeOpenLt(next) {
+    if (!options.continueOnParseError || !next || !RE_TAG_START_CHAR.test(next)) {
+      return;
+    }
+    for (var index = buffer.length - 1; index >= 0; index--) {
+      var str = buffer[index];
+      if (str) {
+        if (str.charAt(str.length - 1) === '<') {
+          buffer[index] = str.slice(0, -1) + '&lt;';
+        }
+        return;
+      }
+    }
+  }
+
   function squashTrailingWhitespace(nextTag) {
     var charsIndex = buffer.length - 1;
     if (buffer.length > 1) {
@@ -1445,12 +1548,17 @@ function minify(value, options, partialMarkup) {
       if (text) {
         hasChars = true;
       }
+      escapeOpenLt(text);
       buffer.push(text);
     },
-    comment: function(text, nonStandard) {
+    // `written` is the markup of a comment that browsers read from what isn't one, to keep as is
+    comment: function(text, nonStandard, written) {
       var prefix = nonStandard ? '<!' : '<!--';
       var suffix = nonStandard ? '>' : '-->';
-      if (isConditionalComment(text)) {
+      if (typeof written === 'string') {
+        text = options.removeComments ? '' : written;
+      }
+      else if (isConditionalComment(text)) {
         var cleaned = cleanConditionalComment(text, options);
         // Minifying its content may write an end tag that ends a `noscript` element around it
         text = prefix + (fallbackDepth && cleaned.search(RE_FALLBACK_END) !== -1 ? text : cleaned) + suffix;
@@ -1471,6 +1579,9 @@ function minify(value, options, partialMarkup) {
         optionalStartTag = '';
         optionalEndTag = '';
       }
+      // What an `htmlmin:ignore` placeholder holds is written in its place
+      var ignored = uidIgnore && text && reIgnorePlaceholder.exec(text);
+      escapeOpenLt(ignored ? ignoredMarkupChunks[+ignored[1]] : text);
       buffer.push(text);
     },
     doctype: function(doctype) {
